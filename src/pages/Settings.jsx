@@ -1,9 +1,22 @@
 import { useState, useEffect } from 'react';
-import { Camera, Info, Users, Plus, Trash2, Eye, EyeOff, Video } from 'lucide-react';
-import { apiFetch } from '../utils/api';
+import { Info, Users, Plus, Eye, EyeOff, Video, Activity } from 'lucide-react';
+import ConfirmButton from '../components/ConfirmButton';
+import { apiFetch, maskRtspUrl } from '../utils/api';
+
+const STREAMS_REFRESH_MS = 10_000;
+
+function Stat({ label, value }) {
+  return (
+    <div className="bg-gray-50 rounded-lg p-4 border border-gray-200">
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-sm font-medium text-gray-700">{label}</span>
+        <span className="text-2xl font-bold text-blue-600 tabular-nums">{value}</span>
+      </div>
+    </div>
+  );
+}
 
 function Settings({ isAdmin = false }) {
-
   // User management state
   const [users, setUsers] = useState([]);
   const [newUsername, setNewUsername] = useState('');
@@ -49,10 +62,17 @@ function Settings({ isAdmin = false }) {
   };
 
   const deleteUser = async (username) => {
+    setUserError('');
     try {
-      await apiFetch(`/api/users/${encodeURIComponent(username)}`, { method: 'DELETE' });
-      fetchUsers();
-    } catch {}
+      const res = await apiFetch(`/api/users/${encodeURIComponent(username)}`, { method: 'DELETE' });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        setUserError(data.message || `Could not remove ${username}`);
+      }
+    } catch {
+      setUserError('Unable to connect to server');
+    }
+    fetchUsers();
   };
 
   // Camera management state
@@ -99,57 +119,68 @@ function Settings({ isAdmin = false }) {
   };
 
   const deleteCamera = async (id) => {
+    setCamError('');
     try {
-      await apiFetch(`/api/cameras/${id}`, { method: 'DELETE' });
-      fetchCameras();
-    } catch {}
+      const res = await apiFetch(`/api/cameras/${id}`, { method: 'DELETE' });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        setCamError(data.message || 'Could not remove the camera');
+      }
+    } catch {
+      setCamError('Unable to connect to server');
+    }
+    fetchCameras();
   };
 
+  const [streams, setStreams] = useState([]);
+
+  useEffect(() => {
+    if (!isAdmin) return;
+    const load = async () => {
+      try {
+        const res = await apiFetch('/api/streams');
+        if (res.ok) setStreams(await res.json());
+      } catch {}
+    };
+    load();
+    const timer = setInterval(load, STREAMS_REFRESH_MS);
+    return () => clearInterval(timer);
+  }, [isAdmin]);
+
+  const streamFor    = (camera) => streams.find((st) => String(st.port) === String(camera.wsPort));
+  const runningCount = streams.filter((st) => st.active).length;
+  const viewerCount  = streams.reduce((sum, st) => sum + (st.viewers || 0), 0);
+
   return (
-    <div className="flex-1 flex flex-col bg-gray-50 min-h-screen">
+    <div className="flex-1 flex flex-col bg-gray-50 min-h-0">
       {/* Header */}
-      <div className="bg-white border-b border-gray-200 px-8 py-6">
-        <div className="flex items-center justify-between">
-          <div>
-            <h1 className="text-2xl font-bold text-gray-900">Settings</h1>
-            <p className="text-sm text-gray-500 mt-1">Configure application settings and preferences</p>
-          </div>
-        </div>
+      <div className="bg-white border-b border-gray-200 px-4 md:px-8 py-4 md:py-6">
+        <h1 className="text-lg md:text-2xl font-bold text-gray-900">Settings</h1>
+        <p className="text-sm text-gray-500 mt-1">Cameras, users and live stream status</p>
       </div>
 
       {/* Content Area */}
-      <div className="flex-1 overflow-y-auto p-6 space-y-4">
+      <div className="flex-1 overflow-y-auto p-3 md:p-6 space-y-4">
 
         {/* Camera Configuration */}
         <div className="bg-white rounded-xl border border-gray-200 shadow-sm">
           <div className="px-5 py-3.5 border-b border-gray-200">
             <div className="flex items-center gap-3">
               <div className="p-2 bg-purple-50 rounded-lg">
-                <Camera className="w-5 h-5 text-purple-600" />
+                <Activity className="w-5 h-5 text-purple-600" />
               </div>
               <div>
-                <h2 className="text-base font-semibold text-gray-900">Camera Configuration</h2>
-                <p className="text-sm text-gray-500">RTSP camera stream settings</p>
+                <h2 className="text-base font-semibold text-gray-900">Camera Overview</h2>
+                <p className="text-sm text-gray-500">Live status, refreshed every 10 seconds</p>
               </div>
             </div>
           </div>
 
           <div className="p-5">
-            <div className="grid grid-cols-2 gap-3 mb-3">
-              <div className="bg-gray-50 rounded-lg p-4 border border-gray-200">
-                <div className="flex items-center justify-between">
-                  <span className="text-sm font-medium text-gray-700">Configured Cameras</span>
-                  <span className="text-2xl font-bold text-blue-600">
-                    {JSON.parse(localStorage.getItem('rtsp-cameras') || '[]').length}
-                  </span>
-                </div>
-              </div>
-              <div className="bg-gray-50 rounded-lg p-4 border border-gray-200">
-                <div className="flex items-center justify-between">
-                  <span className="text-sm font-medium text-gray-700">WebSocket Port</span>
-                  <span className="text-2xl font-bold text-blue-600">9900</span>
-                </div>
-              </div>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 mb-3">
+              <Stat label="Cameras" value={cameras.length} />
+              <Stat label="Streams running" value={runningCount} />
+              <Stat label="Viewers now" value={viewerCount} />
             </div>
 
             <div className="bg-yellow-50 rounded-lg p-4 border border-yellow-200">
@@ -187,7 +218,7 @@ function Settings({ isAdmin = false }) {
           </div>
 
           <div className="p-5">
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="bg-gray-50 rounded-lg p-4 border border-gray-200">
                 <div className="flex flex-col">
                   <span className="text-xs text-gray-500 mb-1">Application</span>
@@ -226,15 +257,19 @@ function Settings({ isAdmin = false }) {
                     <li key={c.id} className="flex items-center justify-between gap-2 px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-lg">
                       <div className="min-w-0">
                         <p className="text-sm font-medium text-gray-800 truncate">{c.name}</p>
-                        <p className="text-xs text-gray-400 truncate">{c.rtspUrl}</p>
+                        <p className="text-xs text-gray-400 truncate" title="Password hidden">{maskRtspUrl(c.rtspUrl)}</p>
                       </div>
-                      <button
-                        onClick={() => deleteCamera(c.id)}
-                        className="p-1.5 text-gray-400 hover:text-red-600 hover:bg-red-50 rounded transition-colors flex-shrink-0"
-                        title="Remove camera"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
+                      <div className="flex items-center gap-2 flex-shrink-0">
+                        {streamFor(c)?.active ? (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-medium bg-green-100 text-green-700">
+                            <Eye className="w-3.5 h-3.5" />
+                            {streamFor(c).viewers}
+                          </span>
+                        ) : (
+                          <span className="px-2 py-0.5 rounded-md text-xs font-medium bg-gray-100 text-gray-500">Idle</span>
+                        )}
+                        <ConfirmButton title="Remove camera" onConfirm={() => deleteCamera(c.id)} />
+                      </div>
                     </li>
                   ))}
                 </ul>
@@ -295,14 +330,8 @@ function Settings({ isAdmin = false }) {
                 <ul className="space-y-2">
                   {users.map(u => (
                     <li key={u.username} className="flex items-center justify-between px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-lg">
-                      <span className="text-sm font-medium text-gray-800">{u.username}</span>
-                      <button
-                        onClick={() => deleteUser(u.username)}
-                        className="p-1.5 text-gray-400 hover:text-red-600 hover:bg-red-50 rounded transition-colors"
-                        title="Remove user"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
+                      <span className="text-sm font-medium text-gray-800 truncate">{u.username}</span>
+                      <ConfirmButton title="Remove user" onConfirm={() => deleteUser(u.username)} />
                     </li>
                   ))}
                 </ul>
@@ -334,8 +363,8 @@ function Settings({ isAdmin = false }) {
                   />
                   <button
                     type="button"
-                    tabIndex={-1}
                     onClick={() => setShowNewPassword(v => !v)}
+                    aria-label={showNewPassword ? 'Hide password' : 'Show password'}
                     className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600"
                   >
                     {showNewPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}

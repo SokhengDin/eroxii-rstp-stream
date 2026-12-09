@@ -1,5 +1,6 @@
 import { useState } from 'react';
-import { Eye, EyeOff, LogIn } from 'lucide-react';
+import { Eye, EyeOff, LogIn, Clock } from 'lucide-react';
+import { SESSION_EXPIRED_KEY } from '../utils/api';
 
 function LoginPage({ onLoginSuccess }) {
   const [username, setUsername] = useState('');
@@ -7,6 +8,11 @@ function LoginPage({ onLoginSuccess }) {
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
+  const [expired] = useState(() => {
+    const flag = sessionStorage.getItem(SESSION_EXPIRED_KEY) === '1';
+    sessionStorage.removeItem(SESSION_EXPIRED_KEY);
+    return flag;
+  });
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -21,7 +27,7 @@ function LoginPage({ onLoginSuccess }) {
       const data = await res.json();
       if (data.success) {
         localStorage.setItem('auth-token', data.token);
-        onLoginSuccess({ isAdmin: !!data.isAdmin });
+        onLoginSuccess({ isAdmin: !!data.isAdmin, username: data.username || username });
       } else {
         setError(data.message || 'Invalid credentials');
       }
@@ -33,7 +39,7 @@ function LoginPage({ onLoginSuccess }) {
   };
 
   return (
-    <div className="flex-1 flex flex-col bg-gray-50 min-h-screen items-center justify-center">
+    <div className="flex-1 flex flex-col bg-gray-50 min-h-[100dvh] items-center justify-center px-4">
       <div className="w-full max-w-sm">
         {/* Header card — matches page header style */}
         <div className="bg-white border border-gray-200 rounded-xl shadow-sm overflow-hidden">
@@ -82,8 +88,8 @@ function LoginPage({ onLoginSuccess }) {
                 />
                 <button
                   type="button"
-                  tabIndex={-1}
                   onClick={() => setShowPassword((v) => !v)}
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
                   className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 transition-colors"
                 >
                   {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
@@ -92,6 +98,13 @@ function LoginPage({ onLoginSuccess }) {
             </div>
 
             {/* Error */}
+            {expired && !error && (
+              <div className="flex items-center gap-2 px-4 py-2.5 bg-amber-50 border border-amber-200 rounded-lg">
+                <Clock className="w-4 h-4 text-amber-600 flex-shrink-0" />
+                <span className="text-sm text-amber-800">Your session expired. Please sign in again.</span>
+              </div>
+            )}
+
             {error && (
               <div className="flex items-center gap-2 px-4 py-2.5 bg-red-50 border border-red-200 rounded-lg">
                 <span className="text-sm text-red-700">{error}</span>

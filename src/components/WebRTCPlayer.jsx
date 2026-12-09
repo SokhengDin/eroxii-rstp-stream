@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
+import StreamOverlay, { LiveBadge } from './StreamOverlay';
 
 export default function WebRTCPlayer({ streamName, active, onStop }) {
   const videoRef = useRef(null);
   const pcRef = useRef(null);
   const [status, setStatus] = useState('idle');
   const [attempt, setAttempt] = useState(0);
+  const [lostAt, setLostAt] = useState(null);
 
   const stop = useCallback(() => {
     if (pcRef.current) {
@@ -126,22 +128,27 @@ export default function WebRTCPlayer({ streamName, active, onStop }) {
     };
   }, [active, streamName, attempt]);
 
-  const statusColor = {
-    connected: '#4ade80',
-    connecting: '#fbbf24',
-    disconnected: '#ef4444',
-    error: '#ef4444',
-    idle: '#6b7280',
-  }[status] ?? '#6b7280';
+  useEffect(() => {
+    if (status === 'disconnected' || status === 'error') {
+      setLostAt((t) => t || Date.now());
+    } else if (status === 'connected') {
+      setLostAt(null);
+    }
+  }, [status]);
 
   if (!active) return null;
 
+  const overlayState = {
+    connected:    'live',
+    connecting:   lostAt ? 'reconnecting' : 'connecting',
+    disconnected: 'reconnecting',
+    error:        'reconnecting',
+    idle:         'connecting',
+  }[status] ?? 'connecting';
+
   return (
     <div className="absolute inset-0">
-      <div className="absolute top-1 left-1 z-10 flex items-center gap-1 bg-black/60 backdrop-blur-sm px-1.5 py-0.5 rounded text-[10px]">
-        <span className="w-1.5 h-1.5 rounded-full" style={{ backgroundColor: statusColor }} />
-        <span className="text-white font-medium">{status}</span>
-      </div>
+      {status === 'connected' && <LiveBadge live label="LIVE" />}
       <video
         ref={videoRef}
         autoPlay
@@ -149,6 +156,7 @@ export default function WebRTCPlayer({ streamName, active, onStop }) {
         playsInline
         className="absolute inset-0 w-full h-full object-contain"
       />
+      <StreamOverlay state={overlayState} since={lostAt} />
     </div>
   );
 }

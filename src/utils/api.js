@@ -1,3 +1,5 @@
+export const SESSION_EXPIRED_KEY = 'session-expired';
+
 export function authHeaders(extra = {}) {
   const token = localStorage.getItem('auth-token');
   return {
@@ -5,6 +7,12 @@ export function authHeaders(extra = {}) {
     ...(token ? { 'x-session-token': token } : {}),
     ...extra,
   };
+}
+
+export function clearSession() {
+  localStorage.removeItem('auth-token');
+  localStorage.removeItem('auth-is-admin');
+  localStorage.removeItem('auth-username');
 }
 
 export async function apiFetch(url, options = {}) {
@@ -15,9 +23,14 @@ export async function apiFetch(url, options = {}) {
       ...(options.headers || {}),
     },
   });
-  if (res.status === 401) {
-    localStorage.removeItem('auth-token');
+  if (res.status === 401 && localStorage.getItem('auth-token')) {
+    clearSession();
+    sessionStorage.setItem(SESSION_EXPIRED_KEY, '1');
     window.location.reload();
   }
   return res;
+}
+
+export function maskRtspUrl(url) {
+  return String(url || '').replace(/(\/\/[^:/@]+:)[^@/]*@/, '$1••••@');
 }

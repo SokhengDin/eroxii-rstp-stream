@@ -594,7 +594,7 @@ app.post('/api/login', async (req, res) => {
 
   loginFailures.delete(key);
   const token = createSession(username, isAdmin);
-  res.json({ success: true, token, isAdmin });
+  res.json({ success: true, token, isAdmin, username });
 });
 
 app.post('/api/logout', (req, res) => {
@@ -707,7 +707,7 @@ app.post('/api/start-stream', requireAuth, (req, res) => {
   });
 });
 
-app.post('/api/stop-stream', requireAuth, (req, res) => {
+app.post('/api/stop-stream', requireAdmin, (req, res) => {
   const { wsPort } = req.body || {};
   const id = String(wsPort);
   if (!stopStream(id)) {
@@ -726,6 +726,25 @@ app.get('/api/streams', requireAuth, (req, res) => {
   })));
 });
 
+const gateLog = new Map();
+
+function recordGate(gateId, entry) {
+  gateLog.set(gateId, { ...entry, at: Date.now() });
+}
+
+function parseGateState(body) {
+  try {
+    const { state } = JSON.parse(body);
+    return typeof state === 'boolean' ? state : null;
+  } catch {
+    return null;
+  }
+}
+
+app.get('/api/gate', requireAuth, (req, res) => {
+  res.json(Object.fromEntries(gateLog));
+});
+
 app.get('/api/gate/:gateId', requireAuth, async (req, res) => {
   const { gateId } = req.params;
   const { control } = req.query;
@@ -741,16 +760,18 @@ app.get('/api/gate/:gateId', requireAuth, async (req, res) => {
     const body = await upstream.text();
     console.log(`[gate] ${who} ${control} ${gateId} -> ${upstream.status}`);
     if (!upstream.ok) {
-      return res.status(502).json({ success: false, message: `Gate API returned HTTP ${upstream.status}` });
+      const message = `Gate API returned HTTP ${upstream.status}`;
+      recordGate(gateId, { control, by: who, ok: false, state: null, message });
+      return res.status(502).json({ success: false, message });
     }
+    recordGate(gateId, { control, by: who, ok: true, state: parseGateState(body) });
     res.status(200).type(upstream.headers.get('content-type') || 'application/json').send(body);
   } catch (err) {
     const timedOut = err.name === 'TimeoutError' || err.name === 'AbortError';
+    const message = timedOut ? `Gate API did not answer within ${GATE_TIMEOUT_MS / 1000}s` : 'Gate API unreachable';
     console.warn(`[gate] ${who} ${control} ${gateId} failed: ${timedOut ? 'timeout' : err.message}`);
-    res.status(timedOut ? 504 : 502).json({
-      success: false,
-      message: timedOut ? `Gate API did not answer within ${GATE_TIMEOUT_MS / 1000}s` : 'Gate API unreachable',
-    });
+    recordGate(gateId, { control, by: who, ok: false, state: null, message });
+    res.status(timedOut ? 504 : 502).json({ success: false, message });
   }
 });
 
