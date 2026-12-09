@@ -93,11 +93,13 @@ function CameraDisplay() {
       }
       if (response?.success) {
         const wsPath = response.ws_url;
-        const token = encodeURIComponent(localStorage.getItem('auth-token') || '');
-        const wsUrl = wsPath.startsWith('ws')
-          ? wsPath
-          : `${window.location.protocol === 'https:' ? 'wss' : 'ws'}://${window.location.host}${wsPath}?token=${token}`;
-        setCameras(prev => prev.map(c => c.id === camera.id ? { ...c, active: true, wsUrl } : c));
+        const isPath = !wsPath.startsWith('ws');
+        const wsUrl = isPath
+          ? `${window.location.protocol === 'https:' ? 'wss' : 'ws'}://${window.location.host}${wsPath}`
+          : wsPath;
+        const token = localStorage.getItem('auth-token');
+        const wsProtocols = isPath && token ? [token] : undefined;
+        setCameras(prev => prev.map(c => c.id === camera.id ? { ...c, active: true, wsUrl, wsProtocols } : c));
       }
     } catch {}
   };
@@ -113,7 +115,7 @@ function CameraDisplay() {
           body: JSON.stringify({ wsPort: camera.wsPort }),
         });
       }
-      setCameras(prev => prev.map(c => c.id === camera.id ? { ...c, active: false, wsUrl: null } : c));
+      setCameras(prev => prev.map(c => c.id === camera.id ? { ...c, active: false, wsUrl: null, wsProtocols: undefined } : c));
     } catch {}
   };
 
@@ -282,7 +284,7 @@ function CameraDisplay() {
                       onStop={() => setCameras(prev => prev.map(c => c.id === camera.id ? { ...c, webrtcActive: false } : c))}
                     />
                   ) : camera.active && camera.wsUrl ? (
-                    <RTSPPlayer wsUrl={camera.wsUrl} width={1920} height={1080} />
+                    <RTSPPlayer wsUrl={camera.wsUrl} protocols={camera.wsProtocols} width={1920} height={1080} />
                   ) : null}
                   {((mode === 'jsmpeg' && !camera.active) || (mode === 'webrtc' && !camera.webrtcActive)) && (
                     <div className="absolute inset-0 flex items-center justify-center">

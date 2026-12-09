@@ -7,7 +7,7 @@
   "scripts": {
     "dev": "vite",
     "dev:full": "concurrently \"bun run server\" \"bun run dev\"",
-    "server": "bun server.js",
+    "server": "PORT=3001 bun serve.js",
     "start": "bun serve.js",
     "build": "vite build",
     "preview": "vite preview",
@@ -17,7 +17,6 @@
   "dependencies": {
     "@tauri-apps/api": "^2",
     "@tauri-apps/plugin-opener": "^2",
-    "@tauri-apps/plugin-shell": "^2",
     "bcryptjs": "^3.0.3",
     "dotenv": "^17.4.2",
     "express": "^5.3.0",

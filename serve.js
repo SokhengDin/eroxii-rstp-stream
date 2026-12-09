@@ -1,15 +1,16 @@
 import 'dotenv/config';
 import express from 'express';
 import { WebSocketServer, WebSocket } from 'ws';
-import { spawn } from 'child_process';
+import { spawn, spawnSync } from 'child_process';
 import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
+import { homedir } from 'os';
 import { createServer, request as httpRequest } from 'http';
 import { randomBytes, createHash, timingSafeEqual } from 'crypto';
 import bcrypt from 'bcryptjs';
 import {
   readFileSync, writeFileSync, existsSync, renameSync, mkdirSync,
-  openSync, fsyncSync, closeSync, statSync,
+  openSync, fsyncSync, closeSync, statSync, readdirSync,
 } from 'fs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -25,7 +26,8 @@ const AUTH_PASSWORD = process.env.AUTH_PASSWORD;
 const AUTH_PASSWORD_HASH = process.env.AUTH_PASSWORD_HASH;
 const BCRYPT_COST = 10;
 const GO2RTC_URL = process.env.GO2RTC_URL || 'http://127.0.0.1:1984';
-const FFMPEG_PATH = process.env.FFMPEG_PATH || 'ffmpeg';
+const GATE_API_URL = (process.env.GATE_API_URL || 'http://127.0.0.1:8005').replace(/\/+$/, '');
+const GATE_TIMEOUT_MS = 3000;
 const FFMPEG_LOGLEVEL = process.env.FFMPEG_LOGLEVEL || 'error';
 
 const DATA_DIR = process.env.DATA_DIR || __dirname;
@@ -262,6 +264,50 @@ function requireAdmin(req, res, next) {
   });
 }
 
+function searchFfmpegInDir(dir, depth = 0) {
+  if (depth > 3) return null;
+  let items;
+  try {
+    items = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  const exe = items.find((item) => item.isFile() && item.name.toLowerCase() === 'ffmpeg.exe');
+  if (exe) return join(dir, exe.name);
+  for (const item of items) {
+    if (!item.isDirectory() || item.name.startsWith('.')) continue;
+    const found = searchFfmpegInDir(join(dir, item.name), depth + 1);
+    if (found) return found;
+  }
+  return null;
+}
+
+function findFfmpeg() {
+  if (process.env.FFMPEG_PATH) return process.env.FFMPEG_PATH;
+  if (process.platform !== 'win32') return 'ffmpeg';
+  if (spawnSync('ffmpeg', ['-version'], { stdio: 'ignore' }).status === 0) return 'ffmpeg';
+
+  const home = homedir();
+  const wingetBase = join(home, 'AppData', 'Local', 'Microsoft', 'WinGet', 'Packages');
+  let wingetDirs = [];
+  try {
+    wingetDirs = readdirSync(wingetBase).filter((d) => d.toLowerCase().includes('ffmpeg'));
+  } catch {}
+  for (const dir of wingetDirs) {
+    const found = searchFfmpegInDir(join(wingetBase, dir));
+    if (found) return found;
+  }
+
+  const candidates = [
+    join(home, 'AppData', 'Local', 'Microsoft', 'WinGet', 'Links', 'ffmpeg.exe'),
+    'C:\\ffmpeg\\bin\\ffmpeg.exe',
+    'C:\\Program Files\\ffmpeg\\bin\\ffmpeg.exe',
+    join(home, 'scoop', 'apps', 'ffmpeg', 'current', 'bin', 'ffmpeg.exe'),
+  ];
+  return candidates.find((p) => existsSync(p)) || 'ffmpeg';
+}
+
+const FFMPEG_PATH = findFfmpeg();
 const streams = new Map();
 
 console.log(`Using FFmpeg: ${FFMPEG_PATH}`);
@@ -680,6 +726,34 @@ app.get('/api/streams', requireAuth, (req, res) => {
   })));
 });
 
+app.get('/api/gate/:gateId', requireAuth, async (req, res) => {
+  const { gateId } = req.params;
+  const { control } = req.query;
+  if (!/^[a-z0-9_-]+$/.test(gateId) || (control !== 'open' && control !== 'close')) {
+    return res.status(400).json({ success: false, message: 'Invalid gate id or control' });
+  }
+
+  const who = req.session.username;
+  try {
+    const upstream = await fetch(`${GATE_API_URL}/api/v1/gate/${gateId}?control=${control}`, {
+      signal: AbortSignal.timeout(GATE_TIMEOUT_MS),
+    });
+    const body = await upstream.text();
+    console.log(`[gate] ${who} ${control} ${gateId} -> ${upstream.status}`);
+    if (!upstream.ok) {
+      return res.status(502).json({ success: false, message: `Gate API returned HTTP ${upstream.status}` });
+    }
+    res.status(200).type(upstream.headers.get('content-type') || 'application/json').send(body);
+  } catch (err) {
+    const timedOut = err.name === 'TimeoutError' || err.name === 'AbortError';
+    console.warn(`[gate] ${who} ${control} ${gateId} failed: ${timedOut ? 'timeout' : err.message}`);
+    res.status(timedOut ? 504 : 502).json({
+      success: false,
+      message: timedOut ? `Gate API did not answer within ${GATE_TIMEOUT_MS / 1000}s` : 'Gate API unreachable',
+    });
+  }
+});
+
 app.use('/api', (req, res) => {
   res.status(404).json({ success: false, message: 'Not found' });
 });
@@ -706,7 +780,7 @@ server.on('upgrade', (req, socket, head) => {
   const match = url.pathname.match(/^\/ws\/stream\/([^/]+)$/);
   if (!match) return rejectUpgrade(socket, 404, 'Not Found');
 
-  const token = url.searchParams.get('token');
+  const token = (req.headers['sec-websocket-protocol'] || '').split(',')[0].trim();
   const session = getSession(token);
   if (!session) return rejectUpgrade(socket, 401, 'Unauthorized');
 
@@ -738,7 +812,7 @@ server.listen(PORT, '0.0.0.0', () => {
   console.log(`\n ALPR App with RTSP Streaming`);
   console.log(`   Web App: http://0.0.0.0:${PORT}`);
   console.log(`   Data dir: ${DATA_DIR}`);
-  console.log(`   WebSocket streams: ws://host/ws/stream/<id>?token=<session>\n`);
+  console.log(`   WebSocket streams: ws://host/ws/stream/<id> (session token as subprotocol)\n`);
 });
 
 let shuttingDown = false;
