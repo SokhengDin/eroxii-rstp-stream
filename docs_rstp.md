@@ -140,24 +140,24 @@ initializingRef.current = true;
 
 ### Tauri Desktop App (Recommended)
 ```powershell
-npm run tauri dev
+bun run tauri dev
 ```
 
 ### Browser Mode (requires Node.js server)
 ```powershell
 # Terminal 1: Start server
-npm run server
+bun run server
 
 # Terminal 2: Start frontend
-npm run dev
+bun run dev
 
 # Or both together:
-npm run dev:full
+bun run dev:full
 ```
 
 ### If FFmpeg not detected
 ```powershell
-$env:FFMPEG_PATH="C:\path\to\ffmpeg.exe"; npm run tauri dev
+$env:FFMPEG_PATH="C:\path\to\ffmpeg.exe"; bun run tauri dev
 ```
 
 ## Camera Grid Layout

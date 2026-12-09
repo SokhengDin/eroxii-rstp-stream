@@ -42,10 +42,18 @@ export default function RTSPPlayer({ wsUrl, width = 640, height = 480 }) {
 
     // FPS calculation interval
     let lastFrameCount = 0;
+    let secondsWithoutFrames = 0;
     const fpsInterval = setInterval(() => {
       const currentFrames = frameCountRef.current;
-      setFps(currentFrames - lastFrameCount);
+      const delta = currentFrames - lastFrameCount;
+      setFps(delta);
       lastFrameCount = currentFrames;
+      if (delta > 0) {
+        secondsWithoutFrames = 0;
+        setStatus((s) => (s === 'no signal' || s === 'stalled' ? 'connected' : s));
+      } else if (++secondsWithoutFrames === 10) {
+        setStatus((s) => (s === 'connected' || s === 'stalled' ? 'no signal' : s));
+      }
     }, 1000);
 
     // Frame counter interval
@@ -134,7 +142,8 @@ export default function RTSPPlayer({ wsUrl, width = 640, height = 480 }) {
     switch (status) {
       case 'connected': return '#4ade80';
       case 'connecting': return '#fbbf24';
-      case 'error': return '#ef4444';
+      case 'error':
+      case 'no signal': return '#ef4444';
       default: return '#6b7280';
     }
   };

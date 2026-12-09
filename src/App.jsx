@@ -4,6 +4,7 @@ import CameraDisplay from './pages/CameraDisplay';
 import GateControl from './pages/GateControl';
 import Settings from './pages/Settings';
 import LoginPage from './pages/LoginPage';
+import { authHeaders } from './utils/api';
 
 function App() {
   const [authed, setAuthed] = useState(() => !!localStorage.getItem('auth-token'));
@@ -28,6 +29,7 @@ function App() {
   };
 
   const handleLogout = () => {
+    fetch('/api/logout', { method: 'POST', headers: authHeaders() }).catch(() => {});
     localStorage.removeItem('auth-token');
     localStorage.removeItem('auth-is-admin');
     setAuthed(false);

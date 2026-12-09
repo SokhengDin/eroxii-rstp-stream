@@ -3,12 +3,15 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
+  "packageManager": "bun@1.4.4",
   "scripts": {
     "dev": "vite",
-    "dev:full": "concurrently \"npm run server\" \"npm run dev\"",
-    "server": "node server.js",
+    "dev:full": "concurrently \"bun run server\" \"bun run dev\"",
+    "server": "bun server.js",
+    "start": "bun serve.js",
     "build": "vite build",
     "preview": "vite preview",
+    "audit": "bun audit",
     "tauri": "tauri"
   },
   "dependencies": {
@@ -17,19 +20,22 @@
     "@tauri-apps/plugin-shell": "^2",
     "bcryptjs": "^3.0.3",
     "dotenv": "^17.4.2",
-    "jsonwebtoken": "^9.0.3",
+    "express": "^5.3.0",
     "lucide-react": "^0.562.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
-    "ws": "^8.18.0"
+    "ws": "^8.23.0"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2",
     "@vitejs/plugin-react": "^4.6.0",
     "autoprefixer": "^10.4.23",
     "concurrently": "^9.1.0",
-    "postcss": "^8.5.6",
+    "postcss": "^8.5.23",
     "tailwindcss": "^3.4.19",
-    "vite": "^7.0.4"
+    "vite": "^7.3.7"
+  },
+  "overrides": {
+    "shell-quote": "^1.9.0"
   }
 }

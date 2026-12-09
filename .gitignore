@@ -35,5 +35,7 @@ tests/
 .env.*.local
 
 # User/camera data
+data/
 users.json
 cameras.json
+sessions.json

@@ -59,7 +59,7 @@ function CameraDisplay() {
 
   const registerGo2rtcStream = async (camera) => {
     try {
-      await apiFetch(`/api/go2rtc/api/streams?name=${encodeURIComponent(go2rtcStreamName(camera))}&src=${encodeURIComponent(camera.rtspUrl)}`, { method: 'PUT' });
+      await apiFetch(`/api/go2rtc/api/streams?name=${encodeURIComponent(go2rtcStreamName(camera))}`, { method: 'PUT' });
     } catch {}
   };
 
@@ -93,9 +93,10 @@ function CameraDisplay() {
       }
       if (response?.success) {
         const wsPath = response.ws_url;
+        const token = encodeURIComponent(localStorage.getItem('auth-token') || '');
         const wsUrl = wsPath.startsWith('ws')
           ? wsPath
-          : `${window.location.protocol === 'https:' ? 'wss' : 'ws'}://${window.location.host}${wsPath}`;
+          : `${window.location.protocol === 'https:' ? 'wss' : 'ws'}://${window.location.host}${wsPath}?token=${token}`;
         setCameras(prev => prev.map(c => c.id === camera.id ? { ...c, active: true, wsUrl } : c));
       }
     } catch {}
@@ -277,7 +278,6 @@ function CameraDisplay() {
                   {mode === 'webrtc' ? (
                     <WebRTCPlayer
                       streamName={go2rtcStreamName(camera)}
-                      rtspUrl={camera.rtspUrl}
                       active={!!camera.webrtcActive}
                       onStop={() => setCameras(prev => prev.map(c => c.id === camera.id ? { ...c, webrtcActive: false } : c))}
                     />

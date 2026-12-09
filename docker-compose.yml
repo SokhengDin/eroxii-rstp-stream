@@ -1,3 +1,9 @@
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
 services:
   app:
     build: .
@@ -10,8 +16,8 @@ services:
     restart: unless-stopped
     network_mode: host
     volumes:
-      - ./users.json:/app/users.json
-      - ./cameras.json:/app/cameras.json
+      - ./data:/app/data
+    logging: *logging
 
   go2rtc:
     image: alexxit/go2rtc
@@ -21,3 +27,4 @@ services:
       - ./go2rtc.yaml:/config/go2rtc.yaml
     restart: unless-stopped
     network_mode: host
+    logging: *logging

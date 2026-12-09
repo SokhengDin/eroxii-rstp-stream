@@ -1,46 +1,28 @@
-# Build stage for React frontend
-FROM node:20-alpine AS frontend-builder
+ARG BUN_VERSION=1.4
 
+FROM oven/bun:${BUN_VERSION}-alpine AS frontend-builder
 WORKDIR /app
+COPY package.json bun.lock ./
+RUN bun install --frozen-lockfile
+COPY index.html vite.config.js postcss.config.js tailwind.config.js ./
+COPY public ./public
+COPY src ./src
+RUN bun --bun run build
 
-# Copy package files
-COPY package.json package-lock.json ./
-
-# Install dependencies
-RUN npm ci
-
-# Copy source code
-COPY . .
-
-# Build the application
-RUN npm run build
-
-# Production stage with Node.js + FFmpeg for streaming
-FROM node:20-alpine
-
-# Install FFmpeg
-RUN apk add --no-cache ffmpeg
-
+FROM oven/bun:${BUN_VERSION}-alpine
+RUN apk add --no-cache ffmpeg tini
 WORKDIR /app
-
-# Copy package files
-COPY package.json package-lock.json ./
-
-# Install production dependencies
-RUN npm install ws express bcryptjs jsonwebtoken dotenv
-
-# Copy server files
-COPY server.js ./
+ENV NODE_ENV=production \
+    DATA_DIR=/app/data
+COPY package.json bun.lock ./
+RUN bun install --frozen-lockfile --production && rm -rf /root/.bun/install/cache
 COPY serve.js ./
-
-# Copy built frontend from builder stage
 COPY --from=frontend-builder /app/dist ./dist
+RUN mkdir -p /app/data
 
-# Copy jsmpeg for static serving
-COPY public/jsmpeg.min.js ./dist/
+EXPOSE 80
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD wget -qO- "http://127.0.0.1:${PORT:-80}/api/health" >/dev/null || exit 1
 
-# Expose ports: 80 for web app, 3001 for API, 9900-9910 for WebSocket streams
-EXPOSE 80 3001 9900 9901 9902 9903 9904 9905 9906 9907 9908 9909 9910
-
-# Start the server
-CMD ["node", "serve.js"]
+ENTRYPOINT ["/sbin/tini", "--"]
+CMD ["bun", "serve.js"]

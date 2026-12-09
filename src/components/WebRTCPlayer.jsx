@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
 
-export default function WebRTCPlayer({ streamName, rtspUrl, active, onStop }) {
+export default function WebRTCPlayer({ streamName, active, onStop }) {
   const videoRef = useRef(null);
   const pcRef = useRef(null);
   const [status, setStatus] = useState('idle');
+  const [attempt, setAttempt] = useState(0);
 
   const stop = useCallback(() => {
     if (pcRef.current) {
@@ -16,15 +17,25 @@ export default function WebRTCPlayer({ streamName, rtspUrl, active, onStop }) {
   }, [onStop]);
 
   useEffect(() => {
-    if (!active || !streamName || !rtspUrl) return;
+    if (!active || !streamName) return;
 
     let cancelled = false;
+    let retryTimer = null;
+
+    const scheduleRetry = (ms) => {
+      if (cancelled || retryTimer) return;
+      retryTimer = setTimeout(() => setAttempt((a) => a + 1), ms);
+    };
+    const cancelRetry = () => {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    };
 
     async function connect() {
       setStatus('connecting');
       try {
         await fetch(
-          `/api/go2rtc/api/streams?name=${encodeURIComponent(streamName)}&src=${encodeURIComponent(rtspUrl)}`,
+          `/api/go2rtc/api/streams?name=${encodeURIComponent(streamName)}`,
           {
             method: 'PUT',
             headers: { 'x-session-token': localStorage.getItem('auth-token') || '' },
@@ -47,8 +58,16 @@ export default function WebRTCPlayer({ streamName, rtspUrl, active, onStop }) {
         pc.oniceconnectionstatechange = () => {
           if (cancelled) return;
           const s = pc.iceConnectionState;
-          if (s === 'connected' || s === 'completed') setStatus('connected');
-          else if (s === 'disconnected' || s === 'failed') setStatus('disconnected');
+          if (s === 'connected' || s === 'completed') {
+            cancelRetry();
+            setStatus('connected');
+          } else if (s === 'failed') {
+            setStatus('disconnected');
+            scheduleRetry(3000);
+          } else if (s === 'disconnected') {
+            setStatus('disconnected');
+            scheduleRetry(10000);
+          }
         };
 
         // Force H264 — matches camera codec, no re-encoding in go2rtc
@@ -89,6 +108,7 @@ export default function WebRTCPlayer({ streamName, rtspUrl, active, onStop }) {
         if (!cancelled) {
           console.error('WebRTC:', err);
           setStatus('error');
+          scheduleRetry(5000);
         }
       }
     }
@@ -97,13 +117,14 @@ export default function WebRTCPlayer({ streamName, rtspUrl, active, onStop }) {
 
     return () => {
       cancelled = true;
+      cancelRetry();
       if (pcRef.current) {
         pcRef.current.close();
         pcRef.current = null;
       }
       if (videoRef.current) videoRef.current.srcObject = null;
     };
-  }, [active, streamName, rtspUrl]);
+  }, [active, streamName, attempt]);
 
   const statusColor = {
     connected: '#4ade80',

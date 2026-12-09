@@ -21,7 +21,7 @@ function GateControl() {
     setConsoleOutput(prev => [
       ...prev,
       { timestamp, message, type }
-    ]);
+    ].slice(-500));
   };
 
   const controlGate = async (operation) => {
