@@ -41,7 +41,7 @@ This application streams RTSP video from IP cameras to a web browser using FFmpe
 ├── src-tauri/
 │   └── src/
 │       └── lib.rs              # Rust backend (WebSocket + FFmpeg)
-├── server.js                   # Node.js server (browser mode)
+├── serve.js                    # Bun server (browser mode, Docker)
 ├── public/
 │   └── jsmpeg.min.js           # Patched JSMpeg library
 └── index.html                  # Loads JSMpeg globally
@@ -143,7 +143,7 @@ initializingRef.current = true;
 bun run tauri dev
 ```
 
-### Browser Mode (requires Node.js server)
+### Browser Mode (Bun server on port 3001)
 ```powershell
 # Terminal 1: Start server
 bun run server

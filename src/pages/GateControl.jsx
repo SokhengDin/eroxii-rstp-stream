@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { Unlock, Lock, Terminal, Trash2, AlertCircle, CheckCircle2, Info } from 'lucide-react';
+import { apiFetch } from '../utils/api';
 
 function GateControl() {
   const [selectedGate, setSelectedGate] = useState('barrel1');
@@ -9,7 +10,6 @@ function GateControl() {
   });
   const [consoleOutput, setConsoleOutput] = useState([]);
   const [isLoading, setIsLoading] = useState(false);
-  const [apiUrl, setApiUrl] = useState('http://localhost:8005');
 
   const gates = [
     { id: 'barrel1', name: 'Barrel 1' },
@@ -27,67 +27,42 @@ function GateControl() {
   const controlGate = async (operation) => {
     setIsLoading(true);
     const gateId = selectedGate;
-    const url = `${apiUrl}/api/v1/gate/${gateId}?control=${operation}`;
 
     addConsoleMessage(`Sending ${operation} command to ${gateId}...`, 'info');
 
     try {
-      const response = await fetch(url, {
-        method: 'GET',
-        signal: AbortSignal.timeout(3000),
+      const response = await apiFetch(`/api/gate/${encodeURIComponent(gateId)}?control=${operation}`, {
+        signal: AbortSignal.timeout(6000),
       });
+      const data = await response.json().catch(() => ({}));
 
-      if (response.ok) {
-        const data = await response.json();
+      if (!response.ok) {
+        addConsoleMessage(data.message || `HTTP ${response.status}`, 'error');
+        return;
+      }
 
-        // Update gate status
-        const newState = data.state === true ? 'OPEN' : 'CLOSED';
-        setGateStatus(prev => ({
-          ...prev,
-          [gateId]: {
-            state: newState,
-            lastUpdate: new Date().toLocaleString(),
-          }
-        }));
-
-        addConsoleMessage(
-          `${gateId} ${operation} command successful - State: ${newState}`,
-          'success'
-        );
-      } else {
-        addConsoleMessage(
-          `HTTP ${response.status}: ${response.statusText}`,
-          'error'
-        );
-
-        // Simulate operation for 404 (demonstration mode)
-        if (response.status === 404) {
-          const simulatedState = operation === 'open' ? 'OPEN' : 'CLOSED';
-          setGateStatus(prev => ({
-            ...prev,
-            [gateId]: {
-              state: simulatedState,
-              lastUpdate: new Date().toLocaleString(),
-            }
-          }));
-          addConsoleMessage(
-            'Endpoint not found, simulating operation',
-            'info'
-          );
+      const newState = data.state === true ? 'OPEN' : data.state === false ? 'CLOSED' : 'UNKNOWN';
+      setGateStatus(prev => ({
+        ...prev,
+        [gateId]: {
+          state: newState,
+          lastUpdate: new Date().toLocaleString(),
         }
-      }
+      }));
+
+      addConsoleMessage(
+        newState === 'UNKNOWN'
+          ? `${gateId} ${operation} command sent, but the gate did not report its state`
+          : `${gateId} ${operation} command successful - State: ${newState}`,
+        newState === 'UNKNOWN' ? 'info' : 'success'
+      );
     } catch (error) {
-      if (error.name === 'TimeoutError') {
-        addConsoleMessage(
-          'Connection timeout after 3.0 seconds. Check server connection and try again.',
-          'error'
-        );
-      } else {
-        addConsoleMessage(
-          `Connection error: ${error.message}`,
-          'error'
-        );
-      }
+      addConsoleMessage(
+        error.name === 'TimeoutError'
+          ? 'No answer from the server. Check the connection and try again.'
+          : `Connection error: ${error.message}`,
+        'error'
+      );
     } finally {
       setIsLoading(false);
     }
@@ -160,19 +135,6 @@ function GateControl() {
           <h2 className="text-base font-semibold text-gray-900 mb-4">Control Panel</h2>
 
           <div className="space-y-3">
-            {/* <div>
-              <label className="block text-sm font-medium text-gray-700 mb-2">
-                API Base URL
-              </label>
-              <input
-                type="text"
-                value={apiUrl}
-                onChange={(e) => setApiUrl(e.target.value)}
-                placeholder="http://localhost:8005"
-                className="w-full px-4 py-2.5 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent"
-              />
-            </div> */}
-
             <div>
               <label className="block text-sm font-medium text-gray-700 mb-2">
                 Select Gate

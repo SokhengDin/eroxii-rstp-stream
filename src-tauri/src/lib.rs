@@ -4,19 +4,29 @@ use socket2::{Domain, Socket, Type};
 use std::collections::HashMap;
 use std::env;
 use std::fs;
-use std::io::Read;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use tauri::State;
+use std::time::{Duration, Instant};
+use tauri::{Manager, RunEvent, State};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::net::TcpListener;
-use tokio::sync::{broadcast, RwLock};
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{broadcast, watch, RwLock};
+use tokio::task::JoinHandle;
+use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 use tokio_tungstenite::tungstenite::Message;
 
-// Find FFmpeg executable - searches common Windows locations
+const STALL_TIMEOUT:     Duration = Duration::from_secs(20);
+const STABLE_RUN:        Duration = Duration::from_secs(60);
+const RESTART_MAX_DELAY: Duration = Duration::from_secs(30);
+const STOP_TIMEOUT:      Duration = Duration::from_secs(5);
+const READ_CHUNK:        usize    = 32 * 1024;
+const VIDEO_CHANNEL:     usize    = 100;
+
 fn find_ffmpeg() -> String {
-    // Check environment variable first
     if let Ok(path) = env::var("FFMPEG_PATH") {
         if std::path::Path::new(&path).exists() {
             log::info!("Using FFmpeg from FFMPEG_PATH: {}", path);
@@ -24,7 +34,6 @@ fn find_ffmpeg() -> String {
         }
     }
 
-    // Check if ffmpeg is in PATH
     if let Ok(output) = Command::new("ffmpeg").arg("-version").output() {
         if output.status.success() {
             log::info!("Using FFmpeg from PATH");
@@ -32,8 +41,7 @@ fn find_ffmpeg() -> String {
         }
     }
 
-    // Common Windows locations
-    let home = dirs::home_dir().unwrap_or_default();
+    let home  = dirs::home_dir().unwrap_or_default();
     let paths = vec![
         home.join("AppData/Local/Microsoft/WinGet/Links/ffmpeg.exe"),
         PathBuf::from("C:/ffmpeg/bin/ffmpeg.exe"),
@@ -41,23 +49,19 @@ fn find_ffmpeg() -> String {
         home.join("scoop/apps/ffmpeg/current/bin/ffmpeg.exe"),
     ];
 
-    // Search WinGet packages folder
     let winget_base = home.join("AppData/Local/Microsoft/WinGet/Packages");
-    if winget_base.exists() {
-        if let Ok(entries) = fs::read_dir(&winget_base) {
-            for entry in entries.flatten() {
-                let dir_name = entry.file_name().to_string_lossy().to_lowercase();
-                if dir_name.contains("ffmpeg") {
-                    if let Some(found) = search_ffmpeg_in_dir(&entry.path(), 0) {
-                        log::info!("Found FFmpeg in WinGet: {}", found.display());
-                        return found.to_string_lossy().to_string();
-                    }
+    if let Ok(entries) = fs::read_dir(&winget_base) {
+        for entry in entries.flatten() {
+            let dir_name = entry.file_name().to_string_lossy().to_lowercase();
+            if dir_name.contains("ffmpeg") {
+                if let Some(found) = search_ffmpeg_in_dir(&entry.path(), 0) {
+                    log::info!("Found FFmpeg in WinGet: {}", found.display());
+                    return found.to_string_lossy().to_string();
                 }
             }
         }
     }
 
-    // Check common paths
     for path in paths {
         if path.exists() {
             log::info!("Found FFmpeg at: {}", path.display());
@@ -69,7 +73,6 @@ fn find_ffmpeg() -> String {
     "ffmpeg".to_string()
 }
 
-// Recursively search for ffmpeg.exe in a directory
 fn search_ffmpeg_in_dir(dir: &std::path::Path, depth: u32) -> Option<PathBuf> {
     if depth > 3 {
         return None;
@@ -77,28 +80,26 @@ fn search_ffmpeg_in_dir(dir: &std::path::Path, depth: u32) -> Option<PathBuf> {
 
     let entries: Vec<_> = fs::read_dir(dir).ok()?.flatten().collect();
 
-    // First check files in current directory
     for entry in &entries {
         let path = entry.path();
-        if path.is_file() {
-            if let Some(name) = path.file_name() {
-                if name.to_string_lossy().to_lowercase() == "ffmpeg.exe" {
-                    return Some(path);
-                }
-            }
+        let is_ffmpeg = path
+            .file_name()
+            .map(|n| n.to_string_lossy().eq_ignore_ascii_case("ffmpeg.exe"))
+            .unwrap_or(false);
+        if is_ffmpeg && path.is_file() {
+            return Some(path);
         }
     }
 
-    // Then recurse into subdirectories
     for entry in &entries {
         let path = entry.path();
-        if path.is_dir() {
-            if let Some(name) = path.file_name() {
-                if !name.to_string_lossy().starts_with('.') {
-                    if let Some(found) = search_ffmpeg_in_dir(&path, depth + 1) {
-                        return Some(found);
-                    }
-                }
+        let hidden = path
+            .file_name()
+            .map(|n| n.to_string_lossy().starts_with('.'))
+            .unwrap_or(true);
+        if !hidden && path.is_dir() {
+            if let Some(found) = search_ffmpeg_in_dir(&path, depth + 1) {
+                return Some(found);
             }
         }
     }
@@ -106,385 +107,418 @@ fn search_ffmpeg_in_dir(dir: &std::path::Path, depth: u32) -> Option<PathBuf> {
     None
 }
 
-// Get FFmpeg path (cached)
 fn get_ffmpeg_path() -> String {
     use std::sync::OnceLock;
     static FFMPEG_PATH: OnceLock<String> = OnceLock::new();
     FFMPEG_PATH.get_or_init(find_ffmpeg).clone()
 }
 
-// Stream state management
+fn redact(url: &str) -> String {
+    if let Some(scheme_end) = url.find("://") {
+        let rest     = &url[scheme_end + 3..];
+        let host_end = rest.find('/').unwrap_or(rest.len());
+        if let Some(at) = rest[..host_end].rfind('@') {
+            return format!("{}***@{}", &url[..scheme_end + 3], &rest[at + 1..]);
+        }
+    }
+    url.to_string()
+}
+
 #[derive(Default)]
 pub struct StreamManager {
-    streams: RwLock<HashMap<u16, StreamInfo>>,
+    streams:    RwLock<HashMap<u16, StreamInfo>>,
+    generation: AtomicU64,
 }
 
 struct StreamInfo {
-    rtsp_url: String,
-    shutdown_tx: broadcast::Sender<()>,
+    generation:  u64,
+    rtsp_url:    String,
+    shutdown_tx: watch::Sender<bool>,
+    task:        Option<JoinHandle<()>>,
+}
+
+impl StreamManager {
+    async fn stop(&self, ws_port: u16) -> bool {
+        let info = self.streams.write().await.remove(&ws_port);
+        match info {
+            Some(info) => {
+                shutdown_and_wait(info).await;
+                true
+            }
+            None => false,
+        }
+    }
+
+    async fn stop_all(&self) {
+        let drained: Vec<StreamInfo> = self.streams.write().await.drain().map(|(_, info)| info).collect();
+        futures_util::future::join_all(drained.into_iter().map(shutdown_and_wait)).await;
+    }
+}
+
+async fn shutdown_and_wait(mut info: StreamInfo) {
+    let _ = info.shutdown_tx.send(true);
+    if let Some(task) = info.task.take() {
+        if tokio::time::timeout(STOP_TIMEOUT, task).await.is_err() {
+            log::warn!("Stream task did not stop within {}s", STOP_TIMEOUT.as_secs());
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct StreamStatus {
-    pub port: u16,
+    pub port:     u16,
     pub rtsp_url: String,
-    pub ws_url: String,
-    pub active: bool,
+    pub ws_url:   String,
+    pub active:   bool,
 }
 
 #[derive(Serialize, Deserialize)]
 pub struct StreamResponse {
     pub success: bool,
     pub message: String,
-    pub ws_url: Option<String>,
-    pub port: Option<u16>,
+    pub ws_url:  Option<String>,
+    pub port:    Option<u16>,
 }
 
-// Start RTSP stream and create WebSocket relay
+impl StreamResponse {
+    fn failed(message: String) -> Self {
+        Self { success: false, message, ws_url: None, port: None }
+    }
+}
+
+fn bind_listener(ws_port: u16) -> std::io::Result<TcpListener> {
+    let addr: SocketAddr = ([127, 0, 0, 1], ws_port).into();
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, None)?;
+    #[cfg(not(windows))]
+    socket.set_reuse_address(true)?;
+    socket.bind(&addr.into())?;
+    socket.listen(128)?;
+    socket.set_nonblocking(true)?;
+    TcpListener::from_std(socket.into())
+}
+
 #[tauri::command]
 async fn start_stream(
     rtsp_url: String,
     ws_port: u16,
     stream_manager: State<'_, Arc<StreamManager>>,
 ) -> Result<StreamResponse, String> {
-    log::info!("Received start_stream request: rtsp_url={}, ws_port={}", rtsp_url, ws_port);
+    log::info!("start_stream: rtsp_url={}, ws_port={}", redact(&rtsp_url), ws_port);
 
-    // Check if port is already in use
-    {
-        let streams = stream_manager.streams.read().await;
-        if streams.contains_key(&ws_port) {
-            log::warn!("Port {} is already in use", ws_port);
-            return Ok(StreamResponse {
-                success: false,
-                message: format!("Port {} is already in use", ws_port),
-                ws_url: None,
-                port: None,
-            });
-        }
+    let manager     = Arc::clone(stream_manager.inner());
+    let mut streams = manager.streams.write().await;
+
+    if streams.contains_key(&ws_port) {
+        return Ok(StreamResponse::failed(format!("Port {} is already in use", ws_port)));
     }
 
-    let (shutdown_tx, _) = broadcast::channel::<()>(1);
-    let shutdown_rx = shutdown_tx.subscribe();
-
-    // Store stream info
-    {
-        let mut streams = stream_manager.streams.write().await;
-        streams.insert(
-            ws_port,
-            StreamInfo {
-                rtsp_url: rtsp_url.clone(),
-                shutdown_tx: shutdown_tx.clone(),
-            },
-        );
-    }
-
-    let rtsp_url_clone = rtsp_url.clone();
-    let stream_manager_clone = Arc::clone(&stream_manager.inner());
-
-    // Spawn the stream handler
-    tokio::spawn(async move {
-        if let Err(e) = run_stream_server(rtsp_url_clone, ws_port, shutdown_rx).await {
-            log::error!("Stream server error: {}", e);
+    let listener = match bind_listener(ws_port) {
+        Ok(listener) => listener,
+        Err(e) => {
+            log::error!("Cannot bind 127.0.0.1:{}: {}", ws_port, e);
+            return Ok(StreamResponse::failed(format!("Cannot bind port {}: {}", ws_port, e)));
         }
+    };
 
-        // Clean up on exit
-        let mut streams = stream_manager_clone.streams.write().await;
-        streams.remove(&ws_port);
+    let generation             = manager.generation.fetch_add(1, Ordering::Relaxed);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let task_manager           = Arc::clone(&manager);
+    let task_url               = rtsp_url.clone();
+
+    let task = tokio::spawn(async move {
+        run_stream_server(listener, task_url, ws_port, shutdown_rx).await;
+
+        let mut streams = task_manager.streams.write().await;
+        if streams.get(&ws_port).map(|s| s.generation) == Some(generation) {
+            streams.remove(&ws_port);
+        }
     });
+
+    streams.insert(
+        ws_port,
+        StreamInfo {
+            generation,
+            rtsp_url,
+            shutdown_tx,
+            task: Some(task),
+        },
+    );
 
     Ok(StreamResponse {
         success: true,
         message: format!("Stream started on port {}", ws_port),
-        ws_url: Some(format!("ws://127.0.0.1:{}", ws_port)),
-        port: Some(ws_port),
+        ws_url:  Some(format!("ws://127.0.0.1:{}", ws_port)),
+        port:    Some(ws_port),
     })
 }
 
-// Stop a running stream
 #[tauri::command]
 async fn stop_stream(
     ws_port: u16,
     stream_manager: State<'_, Arc<StreamManager>>,
 ) -> Result<StreamResponse, String> {
-    let mut streams = stream_manager.streams.write().await;
-
-    if let Some(info) = streams.remove(&ws_port) {
-        let _ = info.shutdown_tx.send(());
+    if stream_manager.stop(ws_port).await {
         Ok(StreamResponse {
             success: true,
             message: format!("Stream on port {} stopped", ws_port),
-            ws_url: None,
-            port: Some(ws_port),
+            ws_url:  None,
+            port:    Some(ws_port),
         })
     } else {
-        Ok(StreamResponse {
-            success: false,
-            message: format!("No stream found on port {}", ws_port),
-            ws_url: None,
-            port: None,
-        })
+        Ok(StreamResponse::failed(format!("No stream found on port {}", ws_port)))
     }
 }
 
-// Get all active streams
 #[tauri::command]
 async fn get_active_streams(
     stream_manager: State<'_, Arc<StreamManager>>,
 ) -> Result<Vec<StreamStatus>, String> {
     let streams = stream_manager.streams.read().await;
-    let statuses: Vec<StreamStatus> = streams
+    Ok(streams
         .iter()
         .map(|(port, info)| StreamStatus {
-            port: *port,
+            port:     *port,
             rtsp_url: info.rtsp_url.clone(),
-            ws_url: format!("ws://127.0.0.1:{}", port),
-            active: true,
+            ws_url:   format!("ws://127.0.0.1:{}", port),
+            active:   true,
         })
-        .collect();
-    Ok(statuses)
+        .collect())
 }
 
-// Check if FFmpeg is available
 #[tauri::command]
 async fn check_ffmpeg() -> Result<bool, String> {
-    let ffmpeg_path = get_ffmpeg_path();
-    log::info!("Checking FFmpeg at: {}", ffmpeg_path);
-    match Command::new(&ffmpeg_path).arg("-version").output() {
-        Ok(output) => {
-            log::info!("FFmpeg check result: {}", output.status.success());
-            Ok(output.status.success())
-        }
+    let ffmpeg_path = tokio::task::spawn_blocking(get_ffmpeg_path)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut cmd = tokio::process::Command::new(&ffmpeg_path);
+    cmd.arg("-version").stdout(Stdio::null()).stderr(Stdio::null());
+    hide_console(&mut cmd);
+    match cmd.status().await {
+        Ok(status) => Ok(status.success()),
         Err(e) => {
-            log::error!("FFmpeg check error: {}", e);
+            log::error!("FFmpeg check error ({}): {}", ffmpeg_path, e);
             Ok(false)
         }
     }
 }
 
-// Run the WebSocket server that relays FFmpeg output
+fn hide_console(cmd: &mut tokio::process::Command) {
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
+
 async fn run_stream_server(
+    listener: TcpListener,
     rtsp_url: String,
     ws_port: u16,
-    mut shutdown_rx: broadcast::Receiver<()>,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    log::info!("Attempting to bind WebSocket server on port {}", ws_port);
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let (video_tx, _) = broadcast::channel::<Vec<u8>>(VIDEO_CHANNEL);
 
-    // Create socket with SO_REUSEADDR to allow quick rebinding
-    let addr: SocketAddr = format!("127.0.0.1:{}", ws_port).parse().unwrap();
-    let socket = Socket::new(Domain::IPV4, Type::STREAM, None)?;
-    socket.set_reuse_address(true)?;
-    socket.bind(&addr.into())?;
-    socket.listen(128)?;
-    socket.set_nonblocking(true)?;
+    let supervisor = tokio::spawn(supervise_ffmpeg(rtsp_url, ws_port, video_tx.clone(), shutdown_rx.clone()));
 
-    let listener = TcpListener::from_std(socket.into())?;
-    log::info!("Successfully bound WebSocket server on port {}", ws_port);
-
-    // Create a broadcast channel for video data
-    let (video_tx, _) = broadcast::channel::<Vec<u8>>(100);
-    let video_tx = Arc::new(video_tx);
-
-    // Spawn FFmpeg process
-    let video_tx_clone = Arc::clone(&video_tx);
-    let rtsp_url_clone = rtsp_url.clone();
-
-    // FFmpeg runner task - use spawn_blocking for blocking I/O
-    let ffmpeg_path = get_ffmpeg_path();
-    let ffmpeg_task = tokio::task::spawn_blocking(move || {
-        log::info!("Starting FFmpeg ({}) for RTSP URL: {}", ffmpeg_path, rtsp_url_clone);
-
-        let mut cmd = Command::new(&ffmpeg_path);
-        cmd.args([
-            "-rtsp_transport", "tcp",      // Use TCP for RTSP (more reliable)
-            "-fflags", "nobuffer",         // Reduce buffering
-            "-flags", "low_delay",         // Low delay mode
-            "-i", &rtsp_url_clone,          // Input RTSP URL
-            "-f", "mpegts",                 // Output format: MPEG-TS
-            "-codec:v", "mpeg1video",       // Video codec for jsmpeg
-            "-s", "640x480",                // Resolution
-            "-b:v", "1000k",                // Video bitrate
-            "-bf", "0",                     // No B-frames (lower latency)
-            "-q:v", "5",                    // Quality level
-            "-r", "25",                     // Frame rate
-            "-an",                          // No audio
-            "-flush_packets", "1",          // Flush packets immediately
-            "pipe:1",                       // Output to stdout
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-        // Hide console window on Windows
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x08000000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-
-        let mut child = match cmd.spawn()
-        {
-            Ok(child) => {
-                log::info!("FFmpeg process started with PID: {:?}", child.id());
-                child
-            }
-            Err(e) => {
-                log::error!("Failed to start FFmpeg: {}", e);
-                return;
-            }
-        };
-
-        let stdout = match child.stdout.take() {
-            Some(out) => out,
-            None => {
-                log::error!("Failed to get FFmpeg stdout");
-                return;
-            }
-        };
-
-        let stderr = child.stderr.take();
-
-        // Spawn a thread to read stderr
-        if let Some(stderr) = stderr {
-            std::thread::spawn(move || {
-                use std::io::BufRead;
-                let stderr_reader = std::io::BufReader::new(stderr);
-                for line in stderr_reader.lines() {
-                    if let Ok(line) = line {
-                        log::info!("FFmpeg: {}", line);
-                    }
-                }
-            });
-        }
-
-        let mut reader = std::io::BufReader::with_capacity(32768, stdout);
-        let mut buffer = [0u8; 32768];
-        let mut total_bytes: u64 = 0;
-        let mut last_log_bytes: u64 = 0;
-
-        log::info!("Starting to read FFmpeg output...");
-
-        loop {
-            match reader.read(&mut buffer) {
-                Ok(0) => {
-                    log::info!("FFmpeg stream ended (EOF). Total bytes: {}", total_bytes);
-                    break;
-                }
-                Ok(n) => {
-                    total_bytes += n as u64;
-
-                    // Log every 100KB
-                    if total_bytes - last_log_bytes >= 100000 {
-                        log::info!("FFmpeg: Streamed {} bytes, receivers: {}", total_bytes, video_tx_clone.receiver_count());
-                        last_log_bytes = total_bytes;
-                    }
-
-                    // Always send data - receivers will get it when they connect
-                    let _ = video_tx_clone.send(buffer[..n].to_vec());
-                }
-                Err(e) => {
-                    log::error!("FFmpeg read error: {}", e);
-                    break;
-                }
-            }
-        }
-
-        log::info!("Cleaning up FFmpeg process...");
-        let _ = child.kill();
-        let _ = child.wait();
-    });
-
-    // Accept WebSocket connections
     loop {
         tokio::select! {
-            _ = shutdown_rx.recv() => {
-                log::info!("Shutting down stream server on port {}", ws_port);
-                break;
-            }
-            accept_result = listener.accept() => {
-                match accept_result {
-                    Ok((stream, addr)) => {
-                        log::info!("New WebSocket connection from {}", addr);
-                        let video_rx = video_tx.subscribe();
-
-                        tokio::spawn(async move {
-                            // Custom callback to handle the jsmpeg protocol
-                            let callback = |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
-                                           mut response: tokio_tungstenite::tungstenite::handshake::server::Response| {
-                                // Check if client requested the jsmpeg protocol
-                                if let Some(protocols) = req.headers().get("Sec-WebSocket-Protocol") {
-                                    if let Ok(protocols_str) = protocols.to_str() {
-                                        if protocols_str.contains("jsmpeg") {
-                                            // Echo back the jsmpeg protocol
-                                            response.headers_mut().insert(
-                                                "Sec-WebSocket-Protocol",
-                                                "jsmpeg".parse().unwrap(),
-                                            );
-                                        }
-                                    }
-                                }
-                                Ok(response)
-                            };
-
-                            match tokio_tungstenite::accept_hdr_async(stream, callback).await {
-                                Ok(ws_stream) => {
-                                    log::info!("WebSocket handshake successful");
-                                    handle_ws_connection(ws_stream, video_rx).await;
-                                }
-                                Err(e) => {
-                                    log::error!("WebSocket handshake failed: {}", e);
-                                }
-                            }
-                        });
-                    }
-                    Err(e) => {
-                        log::error!("Accept error: {}", e);
-                    }
+            _ = shutdown_rx.changed() => break,
+            accepted = listener.accept() => match accepted {
+                Ok((stream, addr)) => {
+                    log::info!("[{}] WebSocket connection from {}", ws_port, addr);
+                    tokio::spawn(serve_client(stream, video_tx.subscribe(), shutdown_rx.clone(), ws_port));
+                }
+                Err(e) => {
+                    log::error!("[{}] accept error: {}", ws_port, e);
+                    tokio::time::sleep(Duration::from_millis(200)).await;
                 }
             }
         }
     }
 
-    // Cleanup - abort the blocking FFmpeg task
-    ffmpeg_task.abort();
-
-    Ok(())
+    drop(listener);
+    let _ = supervisor.await;
+    log::info!("[{}] stream server stopped", ws_port);
 }
 
-// Handle individual WebSocket connection
-async fn handle_ws_connection(
-    ws_stream: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
-    mut video_rx: broadcast::Receiver<Vec<u8>>,
-) {
-    let (mut ws_sender, mut ws_receiver) = ws_stream.split();
+enum PumpExit {
+    Shutdown,
+    Ended(String),
+}
 
-    // Send video data to client
-    let send_task = tokio::spawn(async move {
-        while let Ok(data) = video_rx.recv().await {
-            if ws_sender.send(Message::Binary(data.into())).await.is_err() {
-                break;
+async fn supervise_ffmpeg(
+    rtsp_url: String,
+    ws_port: u16,
+    video_tx: broadcast::Sender<Vec<u8>>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let ffmpeg_path = match tokio::task::spawn_blocking(get_ffmpeg_path).await {
+        Ok(path) => path,
+        Err(_) => return,
+    };
+    let mut failures: u32 = 0;
+
+    loop {
+        if *shutdown_rx.borrow() {
+            return;
+        }
+
+        let started = Instant::now();
+        match spawn_ffmpeg(&ffmpeg_path, &rtsp_url, ws_port) {
+            Ok(mut child) => {
+                log::info!("[{}] FFmpeg started (pid {:?}) for {}", ws_port, child.id(), redact(&rtsp_url));
+                let exit = pump_ffmpeg(&mut child, &video_tx, &mut shutdown_rx).await;
+                let _ = child.kill().await;
+                match exit {
+                    PumpExit::Shutdown => return,
+                    PumpExit::Ended(why) => log::warn!("[{}] FFmpeg {}", ws_port, why),
+                }
+            }
+            Err(e) => log::error!("[{}] failed to start FFmpeg ({}): {}", ws_port, ffmpeg_path, e),
+        }
+
+        if started.elapsed() >= STABLE_RUN {
+            failures = 0;
+        }
+        let delay = Duration::from_secs(1u64 << failures.min(5)).min(RESTART_MAX_DELAY);
+        failures = failures.saturating_add(1);
+        log::info!("[{}] restarting FFmpeg in {}s", ws_port, delay.as_secs());
+
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => {}
+            _ = shutdown_rx.changed() => return,
+        }
+    }
+}
+
+fn spawn_ffmpeg(ffmpeg_path: &str, rtsp_url: &str, ws_port: u16) -> std::io::Result<tokio::process::Child> {
+    let mut cmd = tokio::process::Command::new(ffmpeg_path);
+    cmd.args([
+        "-hide_banner",
+        "-nostats",
+        "-loglevel", "error",
+        "-rtsp_transport", "tcp",
+        "-fflags", "nobuffer",
+        "-flags", "low_delay",
+        "-i", rtsp_url,
+        "-f", "mpegts",
+        "-codec:v", "mpeg1video",
+        "-s", "640x480",
+        "-b:v", "1000k",
+        "-bf", "0",
+        "-q:v", "5",
+        "-r", "25",
+        "-an",
+        "-flush_packets", "1",
+        "pipe:1",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
+    hide_console(&mut cmd);
+
+    let mut child = cmd.spawn()?;
+
+    if let Some(stderr) = child.stderr.take() {
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                log::warn!("[{}] FFmpeg: {}", ws_port, redact(&line));
+            }
+        });
+    }
+
+    Ok(child)
+}
+
+async fn pump_ffmpeg(
+    child: &mut tokio::process::Child,
+    video_tx: &broadcast::Sender<Vec<u8>>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> PumpExit {
+    let Some(mut stdout) = child.stdout.take() else {
+        return PumpExit::Ended("has no stdout".into());
+    };
+    let mut buffer = vec![0u8; READ_CHUNK];
+
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => return PumpExit::Shutdown,
+            read = tokio::time::timeout(STALL_TIMEOUT, stdout.read(&mut buffer)) => match read {
+                Err(_)        => return PumpExit::Ended(format!("sent no data for {}s", STALL_TIMEOUT.as_secs())),
+                Ok(Ok(0))     => return PumpExit::Ended("exited".into()),
+                Ok(Err(e))    => return PumpExit::Ended(format!("read error: {}", e)),
+                Ok(Ok(n))     => {
+                    let _ = video_tx.send(buffer[..n].to_vec());
+                }
             }
         }
-    });
+    }
+}
 
-    // Handle incoming messages (for keep-alive/control)
-    let recv_task = tokio::spawn(async move {
+async fn serve_client(
+    stream: tokio::net::TcpStream,
+    mut video_rx: broadcast::Receiver<Vec<u8>>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    ws_port: u16,
+) {
+    let callback = |req: &Request, mut response: Response| {
+        let wants_jsmpeg = req
+            .headers()
+            .get("Sec-WebSocket-Protocol")
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.split(',').any(|p| p.trim() == "jsmpeg"))
+            .unwrap_or(false);
+        if wants_jsmpeg {
+            response
+                .headers_mut()
+                .insert("Sec-WebSocket-Protocol", "jsmpeg".parse().unwrap());
+        }
+        Ok(response)
+    };
+
+    let ws_stream = match tokio_tungstenite::accept_hdr_async(stream, callback).await {
+        Ok(ws) => ws,
+        Err(e) => {
+            log::warn!("[{}] WebSocket handshake failed: {}", ws_port, e);
+            return;
+        }
+    };
+
+    let (mut ws_sender, mut ws_receiver) = ws_stream.split();
+
+    let send = async {
+        loop {
+            match video_rx.recv().await {
+                Ok(data) => {
+                    if ws_sender.send(Message::Binary(data)).await.is_err() {
+                        break;
+                    }
+                }
+                Err(RecvError::Lagged(skipped)) => {
+                    log::warn!("[{}] slow client skipped {} chunks", ws_port, skipped);
+                }
+                Err(RecvError::Closed) => break,
+            }
+        }
+    };
+
+    let recv = async {
         while let Some(msg) = ws_receiver.next().await {
             match msg {
-                Ok(Message::Close(_)) => break,
-                Ok(Message::Ping(data)) => {
-                    // Pong is handled automatically by tungstenite
-                    log::debug!("Received ping: {:?}", data);
-                }
-                Err(_) => break,
+                Ok(Message::Close(_)) | Err(_) => break,
                 _ => {}
             }
         }
-    });
+    };
 
-    // Wait for either task to complete
     tokio::select! {
-        _ = send_task => {}
-        _ = recv_task => {}
+        _ = send => {}
+        _ = recv => {}
+        _ = shutdown_rx.changed() => {}
     }
 }
 
@@ -494,7 +528,6 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_shell::init())
         .manage(Arc::new(StreamManager::default()))
         .invoke_handler(tauri::generate_handler![
             start_stream,
@@ -502,6 +535,12 @@ pub fn run() {
             get_active_streams,
             check_ffmpeg
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            if let RunEvent::Exit = event {
+                let manager = Arc::clone(app.state::<Arc<StreamManager>>().inner());
+                tauri::async_runtime::block_on(manager.stop_all());
+            }
+        });
 }

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
 
 // JSMpeg player component for RTSP streams
-export default function RTSPPlayer({ wsUrl, width = 640, height = 480 }) {
+export default function RTSPPlayer({ wsUrl, protocols, width = 640, height = 480 }) {
   const canvasRef = useRef(null);
   const playerRef = useRef(null);
   const frameCountRef = useRef(0);
@@ -81,6 +81,7 @@ export default function RTSPPlayer({ wsUrl, width = 640, height = 480 }) {
         // Create player with proper options for binary WebSocket stream
         const player = new window.JSMpeg.Player(wsUrl, {
           canvas: canvasRef.current,
+          protocols,
           autoplay: true,
           audio: false,
           video: true,
